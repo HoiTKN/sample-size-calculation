@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Retrospective Sampling Calculator | Universal QC Tool</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧮</text></svg>">
+    <style>
+        .gradient-bg {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+        .card-shadow {
+            box-shadow: 0 10px 40px rgba(0,0,0,0.1);
+        }
+        @keyframes pulse-border {
+            0%, 100% { border-color: rgba(59, 130, 246, 0.5); }
+            50% { border-color: rgba(59, 130, 246, 1); }
+        }
+        .pulse-border {
+            animation: pulse-border 2s infinite;
+        }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState, useMemo, useEffect } = React;
+
+        // Standard AQL values per ISO 2859-1
+        const STANDARD_AQL_VALUES = [
+            { value: 0, label: "0 (Zero Tolerance)" },
+            { value: 0.010, label: "0.010" },
+            { value: 0.015, label: "0.015" },
+            { value: 0.025, label: "0.025" },
+            { value: 0.040, label: "0.040" },
+            { value: 0.065, label: "0.065" },
+            { value: 0.10, label: "0.10" },
+            { value: 0.15, label: "0.15" },
+            { value: 0.25, label: "0.25" },
+            { value: 0.40, label: "0.40" },
+            { value: 0.65, label: "0.65" },
+            { value: 1.0, label: "1.0" },
+            { value: 1.5, label: "1.5" },
+            { value: 2.5, label: "2.5" },
+            { value: 4.0, label: "4.0" },
+            { value: 6.5, label: "6.5" },
+            { value: 10.0, label: "10.0" },
+        ];
+
+        // Defect type definitions
+        const DEFECT_TYPES = [
+            { 
+                value: "U", 
+                label: "Unacceptable (U)", 
+                description: "Lỗi không chấp nhận được - Ảnh hưởng an toàn, pháp lý",
+                color: "red",
+                examples: "Kim loại, vi sinh, allergen, vật lạ nguy hiểm"
+            },
+            { 
+                value: "C", 
+                label: "Critical (C)", 
+                description: "Lỗi nghiêm trọng - Ảnh hưởng chức năng chính",
+                color: "orange",
+                examples: "Seal không kín, thiếu thành phần chính, hư hỏng nặng"
+            },
+            { 
+                value: "M", 
+                label: "Major (M)", 
+                description: "Lỗi lớn - Ảnh hưởng thẩm mỹ hoặc chức năng phụ",
+                color: "yellow",
+                examples: "In sai, lệch nhãn, weight không đạt, màu sai"
+            },
+            { 
+                value: "m", 
+                label: "Minor (m)", 
+                description: "Lỗi nhỏ - Không ảnh hưởng đáng kể",
+                color: "green",
+                examples: "Vết xước nhỏ, bẩn nhẹ, nhăn nhẹ bao bì"
+            },
+        ];
+
+        // LTPD Parameters calculation based on defect type and AQL
+        const calculateLTPDParams = (defectType, aql, isIntermittent) => {
+            let ltpd, beta, confidence;
+            
+            // Base multiplier for LTPD (typically 2-3x AQL for isolated lots)
+            const ltpdMultiplier = isIntermittent ? 2.5 : 3;
+            
+            if (defectType === "U" || aql === 0) {
+                // Unacceptable - strictest requirements
+                ltpd = isIntermittent ? 0.005 : 0.01;
+                beta = 0.01;
+                confidence = 99;
+            } else if (defectType === "C" || aql <= 0.65) {
+                // Critical
+                ltpd = Math.max(aql * ltpdMultiplier / 100, isIntermittent ? 0.01 : 0.015);
+                beta = 0.05;
+                confidence = 95;
+            } else if (defectType === "M" || aql <= 2.5) {
+                // Major
+                ltpd = Math.max(aql * ltpdMultiplier / 100, isIntermittent ? 0.02 : 0.025);
+                beta = 0.05;
+                confidence = 95;
+            } else {
+                // Minor
+                ltpd = Math.max(aql * ltpdMultiplier / 100, isIntermittent ? 0.04 : 0.05);
+                beta = 0.10;
+                confidence = 90;
+            }
+            
+            // Cap LTPD at reasonable maximum
+            ltpd = Math.min(ltpd, 0.15);
+            
+            return { ltpd, beta, confidence };
+        };
+
+        // Calculate sample size using LTPD formula (c=0)
+        const calculateSampleSize = (ltpd, beta) => {
+            if (ltpd <= 0 || ltpd >= 1) return 0;
+            return Math.ceil(Math.log(beta) / Math.log(1 - ltpd));
+        };
+
+        // Quick reference table for common scenarios
+        const QUICK_REFERENCE = [
+            { type: "U", aql: 0, ltpd: 1.0, beta: 1, n: 459 },
+            { type: "U", aql: 0, ltpd: 0.5, beta: 1, n: 919 },
+            { type: "C", aql: 0.65, ltpd: 2.0, beta: 5, n: 149 },
+            { type: "C", aql: 1.0, ltpd: 3.0, beta: 5, n: 99 },
+            { type: "M", aql: 1.5, ltpd: 4.5, beta: 5, n: 65 },
+            { type: "M", aql: 2.5, ltpd: 6.5, beta: 5, n: 45 },
+            { type: "m", aql: 4.0, ltpd: 10, beta: 10, n: 22 },
+            { type: "m", aql: 6.5, ltpd: 15, beta: 10, n: 15 },
+        ];
+
+        function App() {
+            // State
+            const [defectType, setDefectType] = useState("");
+            const [aqlValue, setAqlValue] = useState("");
+            const [customAql, setCustomAql] = useState("");
+            const [isIntermittent, setIsIntermittent] = useState(false);
+            const [defectName, setDefectName] = useState("");
+            const [holdDuration, setHoldDuration] = useState(120);
+            const [productionRate, setProductionRate] = useState(3000);
+            const [sublotDuration, setSublotDuration] = useState(30);
+            const [inspectionResults, setInspectionResults] = useState([]);
+            const [showQuickRef, setShowQuickRef] = useState(false);
+            
+            // Advanced options
+            const [useCustomLTPD, setUseCustomLTPD] = useState(false);
+            const [customLTPD, setCustomLTPD] = useState("");
+            const [customBeta, setCustomBeta] = useState("");
+
+            // Get actual AQL value
+            const actualAql = useMemo(() => {
+                if (aqlValue === "custom") {
+                    return parseFloat(customAql) || 0;
+                }
+                return parseFloat(aqlValue) || 0;
+            }, [aqlValue, customAql]);
+
+            // Calculations
+            const calculations = useMemo(() => {
+                if (!defectType || aqlValue === "") return null;
+
+                let ltpd, beta, confidence;
+                
+                if (useCustomLTPD && customLTPD && customBeta) {
+                    ltpd = parseFloat(customLTPD) / 100;
+                    beta = parseFloat(customBeta) / 100;
+                    confidence = Math.round((1 - beta) * 100);
+                } else {
+                    const params = calculateLTPDParams(defectType, actualAql, isIntermittent);
+                    ltpd = params.ltpd;
+                    beta = params.beta;
+                    confidence = params.confidence;
+                }
+                
+                const sampleSize = calculateSampleSize(ltpd, beta);
+                const totalHoldQty = Math.round((holdDuration / 60) * productionRate);
+                const sublotQty = Math.round((sublotDuration / 60) * productionRate);
+                const numSublots = Math.ceil(holdDuration / sublotDuration);
+                const inspect100Percent = sublotQty <= sampleSize;
+                const actualSampleSize = inspect100Percent ? sublotQty : sampleSize;
+                
+                // Required consecutive passes based on defect type
+                const requiredPasses = (defectType === "U" || actualAql === 0) ? 2 : 1;
+                
+                return { 
+                    ltpd, beta, confidence, sampleSize, totalHoldQty, 
+                    sublotQty, numSublots, inspect100Percent, actualSampleSize,
+                    requiredPasses
+                };
+            }, [defectType, actualAql, aqlValue, isIntermittent, holdDuration, productionRate, sublotDuration, useCustomLTPD, customLTPD, customBeta]);
+
+            // Get defect type info
+            const selectedDefectInfo = DEFECT_TYPES.find(d => d.value === defectType);
+
+            // Color classes based on defect type
+            const getColorClasses = (type) => {
+                switch(type) {
+                    case "U": return { bg: "bg-red-50", border: "border-red-300", text: "text-red-700", badge: "bg-red-100 text-red-800" };
+                    case "C": return { bg: "bg-orange-50", border: "border-orange-300", text: "text-orange-700", badge: "bg-orange-100 text-orange-800" };
+                    case "M": return { bg: "bg-yellow-50", border: "border-yellow-300", text: "text-yellow-700", badge: "bg-yellow-100 text-yellow-800" };
+                    case "m": return { bg: "bg-green-50", border: "border-green-300", text: "text-green-700", badge: "bg-green-100 text-green-800" };
+                    default: return { bg: "bg-gray-50", border: "border-gray-300", text: "text-gray-700", badge: "bg-gray-100 text-gray-800" };
+                }
+            };
+
+            const colorClasses = getColorClasses(defectType);
+
+            // Add inspection result
+            const addInspectionResult = (sublotIndex, passed) => {
+                setInspectionResults(prev => {
+                    const newResults = [...prev];
+                    newResults[sublotIndex] = passed;
+                    return newResults;
+                });
+            };
+
+            // Calculate release decision
+            const releaseDecision = useMemo(() => {
+                if (!calculations || inspectionResults.length === 0) return null;
+                
+                let consecutivePasses = 0;
+                for (let i = 0; i < inspectionResults.length; i++) {
+                    if (inspectionResults[i] === true) {
+                        consecutivePasses++;
+                    } else if (inspectionResults[i] === false) {
+                        consecutivePasses = 0;
+                    }
+                }
+                
+                return {
+                    canRelease: consecutivePasses >= calculations.requiredPasses,
+                    consecutivePasses,
+                    requiredPasses: calculations.requiredPasses
+                };
+            }, [calculations, inspectionResults]);
+
+            // Reset
+            const resetCalculator = () => {
+                setDefectType("");
+                setAqlValue("");
+                setCustomAql("");
+                setIsIntermittent(false);
+                setDefectName("");
+                setHoldDuration(120);
+                setProductionRate(3000);
+                setSublotDuration(30);
+                setInspectionResults([]);
+                setUseCustomLTPD(false);
+                setCustomLTPD("");
+                setCustomBeta("");
+            };
+
+            return (
+                <div className="min-h-screen bg-gradient-to-br from-slate-100 to-blue-100 p-4">
+                    <div className="max-w-5xl mx-auto">
+                        {/* Header */}
+                        <div className="gradient-bg rounded-2xl card-shadow p-6 mb-6 text-white">
+                            <div className="flex items-center justify-between flex-wrap gap-4">
+                                <div>
+                                    <h1 className="text-2xl md:text-3xl font-bold flex items-center gap-3">
+                                        <span className="text-3xl">🧮</span>
+                                        Retrospective Sampling Calculator
+                                    </h1>
+                                    <p className="text-blue-100 mt-2">
+                                        Công cụ tính cỡ mẫu kiểm tra lùi theo LTPD | Universal QC Tool
+                                    </p>
+                                </div>
+                                <div className="flex gap-2">
+                                    <button 
+                                        onClick={() => setShowQuickRef(!showQuickRef)}
+                                        className="flex items-center gap-2 px-4 py-2 bg-white/20 hover:bg-white/30 rounded-lg transition-colors"
+                                    >
+                                        📊 Bảng tra cứu
+                                    </button>
+                                    <button 
+                                        onClick={resetCalculator}
+                                        className="flex items-center gap-2 px-4 py-2 bg-white/20 hover:bg-white/30 rounded-lg transition-colors"
+                                    >
+                                        🔄 Reset
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Quick Reference Table */}
+                        {showQuickRef && (
+                            <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                                <h3 className="font-bold text-lg text-slate-800 mb-4">📊 Bảng tra cứu nhanh - Cỡ mẫu theo LTPD (c=0)</h3>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-sm">
+                                        <thead>
+                                            <tr className="bg-slate-100">
+                                                <th className="p-2 text-left">Type</th>
+                                                <th className="p-2 text-center">AQL (%)</th>
+                                                <th className="p-2 text-center">LTPD (%)</th>
+                                                <th className="p-2 text-center">β (%)</th>
+                                                <th className="p-2 text-center">Confidence</th>
+                                                <th className="p-2 text-center font-bold">Cỡ mẫu (n)</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {QUICK_REFERENCE.map((row, i) => (
+                                                <tr key={i} className={i % 2 === 0 ? "bg-white" : "bg-slate-50"}>
+                                                    <td className="p-2">
+                                                        <span className={`px-2 py-1 rounded text-xs font-medium ${getColorClasses(row.type).badge}`}>
+                                                            {row.type}
+                                                        </span>
+                                                    </td>
+                                                    <td className="p-2 text-center">{row.aql}</td>
+                                                    <td className="p-2 text-center">{row.ltpd}</td>
+                                                    <td className="p-2 text-center">{row.beta}</td>
+                                                    <td className="p-2 text-center">{100 - row.beta}%</td>
+                                                    <td className="p-2 text-center font-bold text-blue-600">{row.n}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <p className="text-xs text-slate-500 mt-3">
+                                    * Công thức: n = ln(β) / ln(1 - LTPD) với Acceptance Number c = 0
+                                </p>
+                            </div>
+                        )}
+
+                        {/* Step 1: Defect Classification */}
+                        <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                            <div className="flex items-center gap-3 mb-5">
+                                <div className="w-10 h-10 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold text-lg">1</div>
+                                <div>
+                                    <h2 className="text-lg font-bold text-slate-800">Phân loại lỗi</h2>
+                                    <p className="text-sm text-slate-500">Chọn loại lỗi và mức AQL theo tiêu chuẩn của ngành hàng</p>
+                                </div>
+                            </div>
+
+                            {/* Defect Name (Optional) */}
+                            <div className="mb-5">
+                                <label className="block text-sm font-medium text-slate-700 mb-2">
+                                    Tên lỗi / Mô tả <span className="text-slate-400">(tùy chọn)</span>
+                                </label>
+                                <input 
+                                    type="text"
+                                    value={defectName}
+                                    onChange={(e) => setDefectName(e.target.value)}
+                                    placeholder="VD: Seal không kín, Thiếu trọng lượng, Vật lạ..."
+                                    className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                                />
+                            </div>
+
+                            {/* Defect Type Selection */}
+                            <div className="mb-5">
+                                <label className="block text-sm font-medium text-slate-700 mb-3">
+                                    Loại lỗi (Defect Type) <span className="text-red-500">*</span>
+                                </label>
+                                <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-3">
+                                    {DEFECT_TYPES.map((type) => {
+                                        const colors = getColorClasses(type.value);
+                                        const isSelected = defectType === type.value;
+                                        return (
+                                            <label 
+                                                key={type.value}
+                                                className={`p-4 border-2 rounded-xl cursor-pointer transition-all ${
+                                                    isSelected 
+                                                        ? `${colors.border} ${colors.bg} ring-2 ring-offset-2 ring-${type.color}-400` 
+                                                        : 'border-slate-200 hover:border-slate-300'
+                                                }`}
+                                            >
+                                                <input 
+                                                    type="radio" 
+                                                    name="defectType" 
+                                                    value={type.value}
+                                                    checked={isSelected}
+                                                    onChange={(e) => {
+                                                        setDefectType(e.target.value);
+                                                        setInspectionResults([]);
+                                                    }}
+                                                    className="sr-only"
+                                                />
+                                                <div className={`font-bold ${isSelected ? colors.text : 'text-slate-800'}`}>
+                                                    {type.label}
+                                                </div>
+                                                <div className="text-xs text-slate-500 mt-1">{type.description}</div>
+                                                <div className="text-xs text-slate-400 mt-2 italic">VD: {type.examples}</div>
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            {/* AQL Selection */}
+                            <div className="grid md:grid-cols-2 gap-5">
+                                <div>
+                                    <label className="block text-sm font-medium text-slate-700 mb-2">
+                                        Giá trị AQL (%) <span className="text-red-500">*</span>
+                                    </label>
+                                    <select 
+                                        value={aqlValue}
+                                        onChange={(e) => {
+                                            setAqlValue(e.target.value);
+                                            setInspectionResults([]);
+                                        }}
+                                        className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                                    >
+                                        <option value="">-- Chọn AQL --</option>
+                                        {STANDARD_AQL_VALUES.map((aql) => (
+                                            <option key={aql.value} value={aql.value}>
+                                                {aql.label}%
+                                            </option>
+                                        ))}
+                                        <option value="custom">📝 Nhập giá trị khác...</option>
+                                    </select>
+                                    
+                                    {aqlValue === "custom" && (
+                                        <input 
+                                            type="number"
+                                            value={customAql}
+                                            onChange={(e) => setCustomAql(e.target.value)}
+                                            placeholder="Nhập giá trị AQL (%)"
+                                            className="w-full mt-2 p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                                            step="0.001"
+                                            min="0"
+                                            max="100"
+                                        />
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="block text-sm font-medium text-slate-700 mb-2">
+                                        Tính chất xuất hiện lỗi
+                                    </label>
+                                    <div className="flex gap-3">
+                                        <label className={`flex-1 p-3 border-2 rounded-lg cursor-pointer transition-all ${!isIntermittent ? 'border-blue-500 bg-blue-50' : 'border-slate-200'}`}>
+                                            <input 
+                                                type="radio" 
+                                                name="defectPattern" 
+                                                checked={!isIntermittent}
+                                                onChange={() => setIsIntermittent(false)}
+                                                className="sr-only"
+                                            />
+                                            <div className="font-medium text-slate-800">📈 Liên tục</div>
+                                            <div className="text-xs text-slate-500">Lỗi xuất hiện thường xuyên, có pattern</div>
+                                        </label>
+                                        <label className={`flex-1 p-3 border-2 rounded-lg cursor-pointer transition-all ${isIntermittent ? 'border-blue-500 bg-blue-50' : 'border-slate-200'}`}>
+                                            <input 
+                                                type="radio" 
+                                                name="defectPattern" 
+                                                checked={isIntermittent}
+                                                onChange={() => setIsIntermittent(true)}
+                                                className="sr-only"
+                                            />
+                                            <div className="font-medium text-slate-800">🎲 Gián đoạn</div>
+                                            <div className="text-xs text-slate-500">Lỗi xuất hiện ngẫu nhiên, sporadic</div>
+                                        </label>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Advanced: Custom LTPD/Beta */}
+                            <div className="mt-5 pt-5 border-t border-slate-200">
+                                <label className="flex items-center gap-2 cursor-pointer">
+                                    <input 
+                                        type="checkbox"
+                                        checked={useCustomLTPD}
+                                        onChange={(e) => setUseCustomLTPD(e.target.checked)}
+                                        className="w-4 h-4 rounded border-slate-300"
+                                    />
+                                    <span className="text-sm font-medium text-slate-700">⚙️ Tùy chỉnh LTPD & Consumer's Risk (nâng cao)</span>
+                                </label>
+                                
+                                {useCustomLTPD && (
+                                    <div className="grid md:grid-cols-2 gap-4 mt-3 p-4 bg-slate-50 rounded-lg">
+                                        <div>
+                                            <label className="block text-sm font-medium text-slate-700 mb-1">LTPD (%)</label>
+                                            <input 
+                                                type="number"
+                                                value={customLTPD}
+                                                onChange={(e) => setCustomLTPD(e.target.value)}
+                                                placeholder="VD: 2.5"
+                                                className="w-full p-2 border border-slate-300 rounded-lg"
+                                                step="0.1"
+                                                min="0.1"
+                                                max="50"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-sm font-medium text-slate-700 mb-1">Consumer's Risk β (%)</label>
+                                            <input 
+                                                type="number"
+                                                value={customBeta}
+                                                onChange={(e) => setCustomBeta(e.target.value)}
+                                                placeholder="VD: 5 hoặc 10"
+                                                className="w-full p-2 border border-slate-300 rounded-lg"
+                                                step="1"
+                                                min="1"
+                                                max="20"
+                                            />
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Selected Summary */}
+                            {defectType && aqlValue !== "" && (
+                                <div className={`mt-5 p-4 rounded-xl border-2 ${colorClasses.border} ${colorClasses.bg}`}>
+                                    <div className="flex items-center gap-3">
+                                        <span className="text-2xl">
+                                            {defectType === "U" ? "🚫" : defectType === "C" ? "⚠️" : defectType === "M" ? "⚡" : "📌"}
+                                        </span>
+                                        <div>
+                                            <div className={`font-bold ${colorClasses.text}`}>
+                                                {selectedDefectInfo?.label} | AQL = {actualAql}%
+                                                {defectName && <span className="font-normal"> - {defectName}</span>}
+                                            </div>
+                                            <div className="text-sm text-slate-600">
+                                                {isIntermittent ? "Lỗi gián đoạn (nghiêm ngặt hơn)" : "Lỗi liên tục"}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Step 2: Production Parameters */}
+                        {defectType && aqlValue !== "" && (
+                            <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                                <div className="flex items-center gap-3 mb-5">
+                                    <div className="w-10 h-10 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold text-lg">2</div>
+                                    <div>
+                                        <h2 className="text-lg font-bold text-slate-800">Thông số sản xuất</h2>
+                                        <p className="text-sm text-slate-500">Nhập thông tin về lô hàng cần kiểm tra lùi</p>
+                                    </div>
+                                </div>
+
+                                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-700 mb-2">
+                                            ⏱️ Thời gian hold (phút)
+                                        </label>
+                                        <input 
+                                            type="number" 
+                                            value={holdDuration}
+                                            onChange={(e) => {
+                                                setHoldDuration(Number(e.target.value));
+                                                setInspectionResults([]);
+                                            }}
+                                            className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                                            min="15"
+                                            step="15"
+                                        />
+                                        <p className="text-xs text-slate-400 mt-1">Thời gian từ mốc kiểm trước đến khi phát hiện lỗi</p>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-700 mb-2">
+                                            🏭 Tốc độ line (đơn vị/giờ)
+                                        </label>
+                                        <input 
+                                            type="number" 
+                                            value={productionRate}
+                                            onChange={(e) => {
+                                                setProductionRate(Number(e.target.value));
+                                                setInspectionResults([]);
+                                            }}
+                                            className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                                            min="100"
+                                            step="100"
+                                        />
+                                        <p className="text-xs text-slate-400 mt-1">Năng suất sản xuất của line</p>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-700 mb-2">
+                                            📦 Chia sub-lot (phút)
+                                        </label>
+                                        <select 
+                                            value={sublotDuration}
+                                            onChange={(e) => {
+                                                setSublotDuration(Number(e.target.value));
+                                                setInspectionResults([]);
+                                            }}
+                                            className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                                        >
+                                            <option value={15}>15 phút</option>
+                                            <option value={30}>30 phút</option>
+                                            <option value={45}>45 phút</option>
+                                            <option value={60}>60 phút</option>
+                                        </select>
+                                        <p className="text-xs text-slate-400 mt-1">Khoảng thời gian mỗi sub-lot</p>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Step 3: Results */}
+                        {calculations && (
+                            <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                                <div className="flex items-center gap-3 mb-5">
+                                    <div className="w-10 h-10 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold text-lg">3</div>
+                                    <div>
+                                        <h2 className="text-lg font-bold text-slate-800">Kết quả tính toán</h2>
+                                        <p className="text-sm text-slate-500">Cỡ mẫu và thông số kiểm tra theo LTPD</p>
+                                    </div>
+                                </div>
+
+                                {/* Key Metrics */}
+                                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                                    <div className="bg-slate-50 rounded-xl p-4 text-center">
+                                        <div className="text-sm text-slate-500">Tổng sản lượng hold</div>
+                                        <div className="text-2xl font-bold text-slate-800">{calculations.totalHoldQty.toLocaleString()}</div>
+                                        <div className="text-xs text-slate-400">đơn vị</div>
+                                    </div>
+                                    <div className="bg-slate-50 rounded-xl p-4 text-center">
+                                        <div className="text-sm text-slate-500">Số sub-lot</div>
+                                        <div className="text-2xl font-bold text-slate-800">{calculations.numSublots}</div>
+                                        <div className="text-xs text-slate-400">{calculations.sublotQty.toLocaleString()} đv/lot</div>
+                                    </div>
+                                    <div className="bg-blue-50 rounded-xl p-4 text-center border-2 border-blue-300 pulse-border">
+                                        <div className="text-sm text-blue-600 font-medium">CỠ MẪU CẦN KIỂM</div>
+                                        <div className="text-3xl font-bold text-blue-700">{calculations.actualSampleSize.toLocaleString()}</div>
+                                        <div className="text-xs text-blue-500">
+                                            {calculations.inspect100Percent ? '⚠️ Kiểm 100%' : 'mẫu/sub-lot'}
+                                        </div>
+                                    </div>
+                                    <div className="bg-green-50 rounded-xl p-4 text-center border-2 border-green-300">
+                                        <div className="text-sm text-green-600 font-medium">Độ tin cậy</div>
+                                        <div className="text-3xl font-bold text-green-700">{calculations.confidence}%</div>
+                                        <div className="text-xs text-green-500">β = {(calculations.beta * 100)}%</div>
+                                    </div>
+                                </div>
+
+                                {/* Statistical Parameters */}
+                                <div className="bg-gradient-to-r from-slate-50 to-blue-50 rounded-xl p-5 mb-6">
+                                    <h3 className="font-bold text-slate-800 mb-3 flex items-center gap-2">
+                                        📐 Thông số thống kê áp dụng
+                                    </h3>
+                                    <div className="grid md:grid-cols-4 gap-4 text-sm">
+                                        <div className="bg-white rounded-lg p-3">
+                                            <div className="text-slate-500">LTPD</div>
+                                            <div className="font-bold text-lg">{(calculations.ltpd * 100).toFixed(2)}%</div>
+                                        </div>
+                                        <div className="bg-white rounded-lg p-3">
+                                            <div className="text-slate-500">Consumer's Risk (β)</div>
+                                            <div className="font-bold text-lg">{(calculations.beta * 100)}%</div>
+                                        </div>
+                                        <div className="bg-white rounded-lg p-3">
+                                            <div className="text-slate-500">Acceptance Number</div>
+                                            <div className="font-bold text-lg">c = 0</div>
+                                        </div>
+                                        <div className="bg-white rounded-lg p-3">
+                                            <div className="text-slate-500">Sub-lot PASS liên tiếp</div>
+                                            <div className="font-bold text-lg">{calculations.requiredPasses}</div>
+                                        </div>
+                                    </div>
+                                    <div className="mt-4 p-3 bg-white rounded-lg border border-slate-200 font-mono text-sm">
+                                        <span className="text-slate-500">Công thức:</span> n = ln({calculations.beta}) / ln(1 - {calculations.ltpd.toFixed(4)}) = <span className="text-blue-600 font-bold">{calculations.sampleSize}</span>
+                                    </div>
+                                </div>
+
+                                {/* Sub-lot Tracking */}
+                                <div className="border-2 border-slate-200 rounded-xl overflow-hidden">
+                                    <div className="bg-slate-100 px-5 py-3 border-b border-slate-200">
+                                        <h3 className="font-bold text-slate-800">🔍 Theo dõi kết quả kiểm tra từng Sub-lot</h3>
+                                        <p className="text-sm text-slate-500">Kiểm lùi từ sub-lot gần nhất (T-1) về trước. Click ✓ (PASS) hoặc ✗ (FAIL)</p>
+                                    </div>
+                                    
+                                    <div className="p-5">
+                                        <div className="flex flex-wrap gap-3 justify-center">
+                                            {Array.from({ length: calculations.numSublots }, (_, i) => {
+                                                const sublotNum = calculations.numSublots - i;
+                                                const result = inspectionResults[i];
+                                                const timeStart = (sublotNum - 1) * sublotDuration;
+                                                const timeEnd = sublotNum * sublotDuration;
+                                                
+                                                return (
+                                                    <div key={i} className="flex flex-col items-center bg-slate-50 rounded-lg p-3 min-w-[80px]">
+                                                        <div className="text-xs font-medium text-slate-600 mb-1">Sub-lot {sublotNum}</div>
+                                                        <div className="text-xs text-slate-400 mb-2">{timeStart}-{timeEnd} phút</div>
+                                                        <div className="flex gap-1">
+                                                            <button
+                                                                onClick={() => addInspectionResult(i, true)}
+                                                                className={`w-10 h-10 rounded-lg flex items-center justify-center transition-all text-lg font-bold ${
+                                                                    result === true 
+                                                                        ? 'bg-green-500 text-white shadow-lg scale-110' 
+                                                                        : 'bg-white border-2 border-slate-200 hover:border-green-400 hover:bg-green-50 text-slate-400'
+                                                                }`}
+                                                                title="PASS - Không tìm thấy lỗi"
+                                                            >
+                                                                ✓
+                                                            </button>
+                                                            <button
+                                                                onClick={() => addInspectionResult(i, false)}
+                                                                className={`w-10 h-10 rounded-lg flex items-center justify-center transition-all text-lg font-bold ${
+                                                                    result === false 
+                                                                        ? 'bg-red-500 text-white shadow-lg scale-110' 
+                                                                        : 'bg-white border-2 border-slate-200 hover:border-red-400 hover:bg-red-50 text-slate-400'
+                                                                }`}
+                                                                title="FAIL - Tìm thấy lỗi"
+                                                            >
+                                                                ✗
+                                                            </button>
+                                                        </div>
+                                                        <div className="text-xs text-slate-400 mt-2">
+                                                            n={calculations.actualSampleSize}
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Step 4: Release Decision */}
+                        {calculations && (
+                            <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                                <div className="flex items-center gap-3 mb-5">
+                                    <div className="w-10 h-10 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold text-lg">4</div>
+                                    <div>
+                                        <h2 className="text-lg font-bold text-slate-800">Hướng dẫn Release / Hold</h2>
+                                        <p className="text-sm text-slate-500">Quy tắc quyết định dựa trên kết quả kiểm tra</p>
+                                    </div>
+                                </div>
+
+                                {/* Release Rules */}
+                                <div className={`p-5 rounded-xl border-2 ${colorClasses.border} ${colorClasses.bg} mb-5`}>
+                                    <h3 className={`font-bold text-lg mb-4 ${colorClasses.text}`}>
+                                        📋 Quy tắc cho {selectedDefectInfo?.label} | AQL = {actualAql}%
+                                    </h3>
+                                    
+                                    <div className="space-y-3">
+                                        <div className="flex items-start gap-3 bg-white/70 p-3 rounded-lg">
+                                            <span className="text-xl">1️⃣</span>
+                                            <div>
+                                                <strong>Kiểm tra mỗi sub-lot:</strong> Lấy ngẫu nhiên <span className="text-blue-700 font-bold">{calculations.actualSampleSize} mẫu</span>
+                                                {calculations.inspect100Percent && <span className="text-red-600 ml-1 font-medium">(= 100% sub-lot)</span>}
+                                            </div>
+                                        </div>
+                                        
+                                        <div className="flex items-start gap-3 bg-white/70 p-3 rounded-lg">
+                                            <span className="text-xl">2️⃣</span>
+                                            <div>
+                                                <strong>Tiêu chí PASS:</strong> Không tìm thấy lỗi nào trong {calculations.actualSampleSize} mẫu (c=0)
+                                            </div>
+                                        </div>
+                                        
+                                        <div className="flex items-start gap-3 bg-white/70 p-3 rounded-lg">
+                                            <span className="text-xl">3️⃣</span>
+                                            <div>
+                                                <strong>Quy tắc Release:</strong> Cần{" "}
+                                                <span className={`font-bold ${defectType === "U" || actualAql === 0 ? "text-red-700" : "text-green-700"}`}>
+                                                    {calculations.requiredPasses} sub-lot liên tiếp PASS
+                                                </span>
+                                                {" "}để release các sub-lot đã kiểm
+                                            </div>
+                                        </div>
+                                        
+                                        <div className="flex items-start gap-3 bg-white/70 p-3 rounded-lg">
+                                            <span className="text-xl">4️⃣</span>
+                                            <div>
+                                                <strong>Nếu FAIL:</strong> Hold sub-lot đó → Tiếp tục kiểm lùi sub-lot trước đó
+                                            </div>
+                                        </div>
+
+                                        {(defectType === "U" || actualAql === 0) && (
+                                            <div className="flex items-start gap-3 bg-red-100 p-3 rounded-lg border border-red-300">
+                                                <span className="text-xl">⚠️</span>
+                                                <div className="text-red-700">
+                                                    <strong>Lưu ý Critical/Unacceptable:</strong> Escalate lên cấp quản lý ngay khi phát hiện lỗi trong quá trình kiểm lùi. Xem xét 100% inspection hoặc mở rộng phạm vi hold.
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Current Status */}
+                                {releaseDecision && (
+                                    <div className="bg-slate-50 rounded-xl p-5">
+                                        <h4 className="font-bold text-slate-800 mb-3">📊 Tình trạng hiện tại</h4>
+                                        
+                                        <div className="flex flex-wrap gap-2 mb-4">
+                                            {Array.from({ length: calculations.numSublots }, (_, i) => {
+                                                const result = inspectionResults[i];
+                                                const sublotNum = calculations.numSublots - i;
+                                                return (
+                                                    <span 
+                                                        key={i}
+                                                        className={`px-3 py-1.5 rounded-full text-sm font-medium ${
+                                                            result === true ? 'bg-green-100 text-green-700 border border-green-300' : 
+                                                            result === false ? 'bg-red-100 text-red-700 border border-red-300' : 
+                                                            'bg-slate-200 text-slate-500 border border-slate-300'
+                                                        }`}
+                                                    >
+                                                        SL-{sublotNum}: {result === true ? '✓ PASS' : result === false ? '✗ FAIL' : '⏳ Chờ'}
+                                                    </span>
+                                                );
+                                            })}
+                                        </div>
+                                        
+                                        {/* Decision Box */}
+                                        <div className={`p-4 rounded-xl ${
+                                            releaseDecision.canRelease 
+                                                ? 'bg-green-100 border-2 border-green-400' 
+                                                : 'bg-yellow-100 border-2 border-yellow-400'
+                                        }`}>
+                                            {releaseDecision.canRelease ? (
+                                                <div className="flex items-center gap-3">
+                                                    <span className="text-4xl">✅</span>
+                                                    <div>
+                                                        <div className="font-bold text-green-700 text-lg">CÓ THỂ RELEASE</div>
+                                                        <div className="text-green-600">
+                                                            Đã đạt {releaseDecision.consecutivePasses}/{releaseDecision.requiredPasses} sub-lot PASS liên tiếp. 
+                                                            Release các sub-lot đã PASS và tất cả sub-lot trước đó.
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="flex items-center gap-3">
+                                                    <span className="text-4xl">⏳</span>
+                                                    <div>
+                                                        <div className="font-bold text-yellow-700 text-lg">TIẾP TỤC KIỂM TRA</div>
+                                                        <div className="text-yellow-600">
+                                                            Cần thêm {releaseDecision.requiredPasses - releaseDecision.consecutivePasses} sub-lot PASS liên tiếp nữa để release.
+                                                            Hiện tại: {releaseDecision.consecutivePasses}/{releaseDecision.requiredPasses}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {/* Formula Reference Card */}
+                        <div className="bg-white rounded-xl card-shadow p-6 mb-6">
+                            <h3 className="font-bold text-slate-800 mb-4 flex items-center gap-2">
+                                📚 Tham khảo & Cơ sở lý thuyết
+                            </h3>
+                            
+                            <div className="grid md:grid-cols-2 gap-5">
+                                <div className="bg-blue-50 p-4 rounded-xl">
+                                    <h4 className="font-semibold text-blue-800 mb-2">Công thức LTPD (c=0)</h4>
+                                    <div className="bg-white p-3 rounded-lg font-mono text-center text-lg">
+                                        n = ln(β) / ln(1 - LTPD)
+                                    </div>
+                                    <p className="text-sm text-blue-600 mt-2">
+                                        Với c=0 (Zero Acceptance): Nếu tìm thấy ≥1 lỗi → FAIL
+                                    </p>
+                                </div>
+                                
+                                <div className="bg-slate-50 p-4 rounded-xl">
+                                    <h4 className="font-semibold text-slate-800 mb-2">Mapping theo Defect Type</h4>
+                                    <table className="w-full text-sm">
+                                        <tbody>
+                                            <tr className="border-b border-slate-200">
+                                                <td className="py-1"><span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-xs">U</span></td>
+                                                <td className="py-1">β=1%, LTPD=0.5-1%</td>
+                                            </tr>
+                                            <tr className="border-b border-slate-200">
+                                                <td className="py-1"><span className="bg-orange-100 text-orange-700 px-2 py-0.5 rounded text-xs">C</span></td>
+                                                <td className="py-1">β=5%, LTPD≈3×AQL</td>
+                                            </tr>
+                                            <tr className="border-b border-slate-200">
+                                                <td className="py-1"><span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded text-xs">M</span></td>
+                                                <td className="py-1">β=5%, LTPD≈3×AQL</td>
+                                            </tr>
+                                            <tr>
+                                                <td className="py-1"><span className="bg-green-100 text-green-700 px-2 py-0.5 rounded text-xs">m</span></td>
+                                                <td className="py-1">β=10%, LTPD≈3×AQL</td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            
+                            <div className="mt-4 p-4 bg-slate-50 rounded-xl text-sm text-slate-600">
+                                <strong>Tiêu chuẩn tham chiếu:</strong> ISO 2859-1 (AQL Sampling), ISO 2859-2 (LQ/LTPD for isolated lots), 
+                                MIL-STD-1916, ASQ LTPD Sampling Methodology
+                            </div>
+                        </div>
+
+                        {/* Footer */}
+                        <div className="text-center text-slate-400 text-sm pb-6">
+                            <p>Retrospective Sampling Calculator v2.0 | Universal QC Tool</p>
+                            <p className="text-xs mt-1">Dựa trên ISO 2859 & LTPD Sampling Methodology</p>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>
